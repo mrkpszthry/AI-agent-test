@@ -9,7 +9,8 @@ import anthropic
 import openai
 from dotenv import load_dotenv
 
-from .budget import Budget, BudgetError
+from . import cli
+from .budget import Budget, BudgetError, CallLimit
 from .providers import Astra, ModelError, Opus
 from .skills import Skills
 from .storage import save_json
@@ -26,7 +27,7 @@ HELP = """\
 /jo, /rossz      értékeld az utolsó választ; ebből tanulja, kinek adja a feladatot
 /hosszu          több soros szöveg beillesztése
 /gyujtes         új skillek keresése most
-/allapot         mai költés, pontszámok, skillek, tanulságok
+/allapot         mai fogyasztás, pontszámok, skillek, tanulságok
 /uj              új beszélgetés
 /kilepes         kilépés
 
@@ -40,8 +41,8 @@ def approve(question: str) -> bool:
         return False
 
 
-def status(team: Team, budget: Budget) -> str:
-    lines = [f"Mai becsült költés: {budget.spent():.2f} $ / {budget.limit:.2f} $", "Pontszámok:"]
+def status(team: Team, budget: Budget | CallLimit) -> str:
+    lines = [budget.summary(), "Pontszámok:"]
     for key, scores in team.scores.items():
         lines.append(f"  {CATEGORIES.get(key, key)}: Opus {scores.get('opus', 0)}, Astra {scores.get('astra', 0)}")
     lines.append("Skillek: " + (", ".join(team.skills.installed()) or "még nincs"))
@@ -68,7 +69,7 @@ def read_long() -> str:
     return "\n".join(lines)
 
 
-def process(line: str, team: Team, budget: Budget) -> None:
+def process(line: str, team: Team, budget: Budget | CallLimit) -> None:
     command, _, rest = line.partition(" ")
     if command == "/hosszu":
         command, rest = "", read_long()
@@ -91,24 +92,53 @@ def process(line: str, team: Team, budget: Budget) -> None:
         print(f"\n{team.handle(text)}")
 
 
+def setting(name: str, default: str) -> str:
+    return os.environ.get(name, "").strip() or default
+
+
+def with_subscription(data: Path):
+    """Előfizetéssel, a telepített Claude Code és Codex programon keresztül."""
+    claude, codex = cli.find_claude(), cli.find_codex()
+    missing = [n for n, p in (("Claude Code", claude), ("Codex", codex)) if not p]
+    if missing:
+        raise ValueError(f"Nincs telepítve: {', '.join(missing)}. A telepítést a README.md írja le.")
+    limit = CallLimit(data / "hivasok.json", int(setting("DAILY_CALL_LIMIT", "100")))
+    for args in (
+        ("Claude", claude, cli.claude_login, ["auth", "login"]),
+        ("ChatGPT (Codex)", codex, cli.codex_login, ["login"]),
+    ):
+        if problem := cli.ensure_login(*args, input):
+            raise ValueError(problem)
+    opus = cli.ClaudeCode(claude, setting("OPUS_MODEL", "claude-opus-5-6"), limit)
+    astra = cli.Codex(codex, setting("ASTRA_MODEL", "gpt-6.3-astra"), limit)
+    return opus, astra, limit
+
+
+def with_api_keys(data: Path):
+    missing = [k for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY") if not setting(k, "")]
+    if missing:
+        raise ValueError(f"Hiányzik a .env fájlból: {', '.join(missing)}")
+    budget = Budget(data / "koltes.json", float(setting("DAILY_LIMIT_USD", "5").replace(",", ".")))
+    opus = Opus(anthropic.Anthropic(), setting("OPUS_MODEL", "claude-opus-5-6"), budget)
+    astra = Astra(openai.OpenAI(), setting("ASTRA_MODEL", "gpt-6.3-astra"), budget)
+    return opus, astra, budget
+
+
 def main() -> None:
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="replace")
     logging.basicConfig(level=logging.ERROR, format="%(levelname)s %(message)s")
     load_dotenv(ROOT / ".env")
-    missing = [k for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY") if not os.environ.get(k, "").strip()]
-    if missing:
-        sys.exit(f"Hiányzik a .env fájlból: {', '.join(missing)}")
     try:
-        limit = float((os.environ.get("DAILY_LIMIT_USD") or "5").replace(",", "."))
         data = ROOT / "data"
-        budget = Budget(data / "koltes.json", limit)
+        mode = setting("MODE", "elofizetes").lower()
+        if mode not in ("elofizetes", "api"):
+            raise ValueError("A MODE értéke elofizetes vagy api lehet.")
+        opus, astra, budget = (with_api_keys if mode == "api" else with_subscription)(data)
         skills = Skills(ROOT / "forrasok.txt", data)
-        opus = Opus(anthropic.Anthropic(), os.environ.get("OPUS_MODEL") or "claude-opus-5-6", budget)
-        astra = Astra(openai.OpenAI(), os.environ.get("ASTRA_MODEL") or "gpt-6.3-astra", budget)
         tools = build_tools(ROOT / "munka", skills, approve)
         team = Team(opus, astra, tools, skills, data, lambda text: print(f"  {text}"))
-    except ValueError as e:
+    except (ValueError, EOFError) as e:
         sys.exit(f"Nem tudok elindulni. {e}")
 
     print("Közös ügynök: Opus + Astra. Súgó: /segitseg\n")

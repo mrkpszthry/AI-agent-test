@@ -1,4 +1,4 @@
-"""Becsült napi költés és korlát."""
+"""Napi korlát: API-kulccsal becsült költés, előfizetéssel a hívások száma."""
 
 import threading
 from datetime import date
@@ -29,6 +29,9 @@ class Budget:
     def spent(self) -> float:
         return self._data.get(date.today().isoformat(), 0.0)
 
+    def summary(self) -> str:
+        return f"Mai becsült költés: {self.spent():.2f} $ / {self.limit:.2f} $"
+
     def check(self) -> None:
         if self.spent() >= self.limit:
             raise BudgetError(
@@ -44,4 +47,32 @@ class Budget:
         with self._lock:
             today = date.today().isoformat()
             self._data[today] = self._data.get(today, 0.0) + cost
+            save_json(self.path, self._data)
+
+
+class CallLimit:
+    """Előfizetésnél nincs külön díj, de a hívások a csomag keretét fogyasztják."""
+
+    def __init__(self, path: Path, limit: int):
+        self.path = path
+        self.limit = limit
+        self._lock = threading.Lock()
+        self._data = load_json(path, {})
+
+    def _today(self) -> dict[str, int]:
+        return self._data.get(date.today().isoformat(), {})
+
+    def summary(self) -> str:
+        today = self._today()
+        detail = ", ".join(f"{k}: {v}" for k, v in sorted(today.items())) or "még nincs"
+        return f"Mai hívások: {sum(today.values())} / {self.limit} ({detail})"
+
+    def check(self) -> None:
+        if sum(self._today().values()) >= self.limit:
+            raise BudgetError(f"Elértük a napi {self.limit} hívást. A .env fájlban módosíthatod (DAILY_CALL_LIMIT).")
+
+    def add(self, label: str) -> None:
+        with self._lock:
+            today = self._data.setdefault(date.today().isoformat(), {})
+            today[label] = today.get(label, 0) + 1
             save_json(self.path, self._data)
