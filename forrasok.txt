@@ -1,0 +1,4 @@
+# Innen gyűjti az ügynök a skilleket: soronként egy nyilvános GitHub-repó, tulajdonos/név alakban.
+# Csak olyan forrást vegyél fel, amelyben megbízol.
+anthropics/skills
+openai/skills
